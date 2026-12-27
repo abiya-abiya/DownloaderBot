@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 import os
@@ -12,12 +13,18 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import CommandStart
 from aiogram.types import (
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultArticle,
+    InputMediaAudio,
+    InputMediaVideo,
+    InputTextMessageContent,
     Message,
 )
 
@@ -33,6 +40,8 @@ DOWNLOAD_DIR = os.path.abspath("downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 URL_CACHE: Dict[str, str] = {}
+# Inline so'rov egasi: fayl avval uning bot bilan chatiga yuklanadi (file_id olish uchun)
+INLINE_OWNERS: Dict[str, int] = {}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -136,6 +145,7 @@ def download_media_sync(url: str, format_id: str, output_base: str) -> str:
             "outtmpl": f"{output_base}.%(ext)s",
             "noplaylist": True,
             "quiet": True,
+            "js_runtimes": {"node": {}},
             # Telegram streaming qila olishi uchun moov atom fayl boshiga suriladi:
             "postprocessor_args": {
                 "ffmpeg": [
@@ -193,6 +203,7 @@ def build_formats_keyboard(info: Dict[str, Any], req_id: str) -> InlineKeyboardM
         buttons.append([InlineKeyboardButton(text="🎬 Eng yaxshi sifat", callback_data=f"dl:{req_id}:best")])
 
     buttons.append([InlineKeyboardButton(text="🎵 MP3 (Audio)", callback_data=f"dl:{req_id}:mp3")])
+    buttons.append([InlineKeyboardButton(text="❌ Bekor qilish", callback_data=f"cancel:{req_id}")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -200,34 +211,99 @@ def build_formats_keyboard(info: Dict[str, Any], req_id: str) -> InlineKeyboardM
 # 5. HANDLERLAR
 # =====================================================================
 
+async def edit_status(callback: CallbackQuery, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
+    """Oddiy chatdagi yoki inline orqali yuborilgan xabar matnini yangilaydi."""
+    if callback.message:
+        await callback.message.edit_text(text, reply_markup=markup)
+    else:
+        await callback.bot.edit_message_text(
+            text, inline_message_id=callback.inline_message_id, reply_markup=markup
+        )
+
+
+async def prepare_formats(url: str, req_id: str) -> Tuple[str, InlineKeyboardMarkup]:
+    info = await asyncio.to_thread(extract_media_info_sync, url)
+    title = html.escape(info.get("title") or "Video")
+    duration = info.get("duration", 0)
+    duration_str = f"{int(duration // 60)}:{int(duration % 60):02d}" if duration else "Noma'lum"
+    caption = f"📹 <b>{title}</b>\n⏱ Davomiyligi: {duration_str}\n\n👇 Formatni tanlang:"
+    return caption, build_formats_keyboard(info, req_id)
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     await message.answer(
         "👋 <b>Assalomu alaykum!</b>\n\n"
-        "Menga video havolasini yuboring, uni 2 GB gacha hajmda yuklab beraman."
+        "Menga video havolasini yuboring, uni 2 GB gacha hajmda yuklab beraman.\n\n"
+        f"Boshqa chatda ishlatish uchun: <code>@{(await message.bot.me()).username} havola</code>"
     )
 
 
-@router.message(F.text.regexp(r"https?://\S+"))
+@router.message(F.text.regexp(r"https?://\S+"), ~F.via_bot)
 async def handle_video_url(message: Message) -> None:
     url = message.text.strip()
     status_msg = await message.reply("🔍 <i>Video ma'lumotlari olinmoqda...</i>")
 
     try:
-        info = await asyncio.to_thread(extract_media_info_sync, url)
-        title = info.get("title", "Video")
-        duration = info.get("duration", 0)
-
         req_id = uuid.uuid4().hex[:8]
         URL_CACHE[req_id] = url
-        keyboard = build_formats_keyboard(info, req_id)
-
-        duration_str = f"{int(duration // 60)}:{int(duration % 60):02d}" if duration else "Noma'lum"
-        caption = f"📹 <b>{title}</b>\n⏱ Davomiyligi: {duration_str}\n\n👇 Formatni tanlang:"
+        caption, keyboard = await prepare_formats(url, req_id)
         await status_msg.edit_text(caption, reply_markup=keyboard)
     except Exception as e:
         logger.exception("Xatolik:")
         await status_msg.edit_text(f"❌ Xatolik yuz berdi: {str(e)[:150]}")
+
+
+@router.inline_query(F.query.regexp(r"^\s*https?://\S+\s*$"))
+async def handle_inline_query(query: InlineQuery) -> None:
+    url = query.query.strip()
+    req_id = uuid.uuid4().hex[:8]
+    # shortcut: kesh xotirada va tozalanmaydi, foydalanuvchi ko'paysa TTL qo'shing
+    URL_CACHE[req_id] = url
+    INLINE_OWNERS[req_id] = query.from_user.id
+    # yt-dlp bu yerda chaqirilmaydi: Telegram inline javobni tez kutadi
+    await query.answer(
+        [
+            InlineQueryResultArticle(
+                id=req_id,
+                title="📥 Videoni yuklab olish",
+                description=url,
+                input_message_content=InputTextMessageContent(message_text=f"📥 {html.escape(url)}"),
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🎬 Formatni tanlash", callback_data=f"fmt:{req_id}")],
+                    [InlineKeyboardButton(text="❌ Bekor qilish", callback_data=f"cancel:{req_id}")],
+                ]),
+            )
+        ],
+        cache_time=0,
+        is_personal=True,
+    )
+
+
+@router.callback_query(F.data.startswith("fmt:"))
+async def handle_inline_formats(callback: CallbackQuery) -> None:
+    await callback.answer()
+    req_id = callback.data.split(":", maxsplit=1)[1]
+    url = URL_CACHE.get(req_id)
+    if not url:
+        await edit_status(callback, "⚠️ Havola eskirgan. Qaytadan yuboring.")
+        return
+    await edit_status(callback, "🔍 <i>Video ma'lumotlari olinmoqda...</i>")
+    try:
+        caption, keyboard = await prepare_formats(url, req_id)
+        await edit_status(callback, caption, keyboard)
+    except Exception as e:
+        logger.exception("Xatolik:")
+        await edit_status(callback, f"❌ Xatolik yuz berdi: {html.escape(str(e)[:150])}")
+
+
+@router.callback_query(F.data.startswith("cancel:"))
+async def handle_cancel(callback: CallbackQuery) -> None:
+    await callback.answer("Bekor qilindi")
+    req_id = callback.data.split(":", maxsplit=1)[1]
+    URL_CACHE.pop(req_id, None)
+    INLINE_OWNERS.pop(req_id, None)
+    await edit_status(callback, "❌ Bekor qilindi.")
 
 
 @router.callback_query(F.data.startswith("dl:"))
@@ -236,11 +312,13 @@ async def handle_format_selection(callback: CallbackQuery) -> None:
     _, req_id, format_id = callback.data.split(":", maxsplit=2)
     url = URL_CACHE.get(req_id)
     if not url:
-        await callback.message.edit_text("⚠️ Havola eskirgan. Qaytadan yuboring.")
+        await edit_status(callback, "⚠️ Havola eskirgan. Qaytadan yuboring.")
         return
 
-    await callback.message.edit_text("⏳ <b>Yuklab olinmoqda va Telegram uchun tayyorlanmoqda...</b>")
+    await edit_status(callback, "⏳ <b>Yuklab olinmoqda va Telegram uchun tayyorlanmoqda...</b>")
 
+    inline_id = callback.inline_message_id
+    chat_id = INLINE_OWNERS[req_id] if inline_id else callback.message.chat.id
     unique_id = f"{req_id}_{uuid.uuid4().hex[:6]}"
     output_base = os.path.join(DOWNLOAD_DIR, unique_id)
     thumb_path = f"{output_base}_thumb.jpg"
@@ -248,12 +326,13 @@ async def handle_format_selection(callback: CallbackQuery) -> None:
 
     try:
         downloaded_file = await asyncio.to_thread(download_media_sync, url, format_id, output_base)
-        await callback.message.edit_text("📤 <b>Telegram'ga yuborilmoqda...</b>")
+        await edit_status(callback, "📤 <b>Telegram'ga yuborilmoqda...</b>")
 
         media_file = FSInputFile(downloaded_file)
 
         if format_id == "mp3":
-            await callback.message.answer_audio(
+            sent = await callback.bot.send_audio(
+                chat_id=chat_id,
                 audio=media_file,
                 caption="🎵 <b>Audio tayyor!</b>"
             )
@@ -266,7 +345,8 @@ async def handle_format_selection(callback: CallbackQuery) -> None:
             thumb_file = FSInputFile(thumb_path) if has_thumb else None
 
             # 3. Telegram'ga barcha parametrlar bilan yuboramiz (00:00 bo'lmaydi!)
-            await callback.message.answer_video(
+            sent = await callback.bot.send_video(
+                chat_id=chat_id,
                 video=media_file,
                 caption="🎬 <b>Video tayyor!</b>",
                 duration=duration,
@@ -276,10 +356,26 @@ async def handle_format_selection(callback: CallbackQuery) -> None:
                 supports_streaming=True
             )
 
-        await callback.message.delete()
+        if inline_id:
+            # Inline xabarga yangi fayl yuklab bo'lmaydi, faqat file_id qo'yiladi
+            if format_id == "mp3":
+                media = InputMediaAudio(media=sent.audio.file_id, caption=sent.caption)
+            else:
+                media = InputMediaVideo(media=sent.video.file_id, caption=sent.caption, supports_streaming=True)
+            await callback.bot.edit_message_media(media=media, inline_message_id=inline_id)
+            await sent.delete()
+        else:
+            await callback.message.delete()
+    except (TelegramForbiddenError, TelegramBadRequest) as e:
+        logger.exception("Telegram rad etdi:")
+        if inline_id and ("chat not found" in str(e) or isinstance(e, TelegramForbiddenError)):
+            bot_name = (await callback.bot.me()).username
+            await edit_status(callback, f"⚠️ Avval @{bot_name} ga kirib /start bosing, keyin qayta urinib ko'ring.")
+        else:
+            await edit_status(callback, f"❌ Xatolik: {html.escape(str(e)[:200])}")
     except Exception as e:
         logger.exception("Yuborishda xatolik:")
-        await callback.message.edit_text(f"❌ Xatolik: {str(e)[:200]}")
+        await edit_status(callback, f"❌ Xatolik: {html.escape(str(e)[:200])}")
     finally:
         # Fayllarni xotiradan tozalaymiz
         if downloaded_file and os.path.exists(downloaded_file):
